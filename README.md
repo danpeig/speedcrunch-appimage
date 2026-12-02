@@ -1,6 +1,7 @@
 # SpeedCrunch – unofficial AppImage builds
 
 [![Build status](https://github.com/danpeig/speedcrunch-appimage/actions/workflows/autogenerate.yml/badge.svg?branch=main)](https://github.com/danpeig/speedcrunch-appimage/actions/workflows/autogenerate.yml)
+[![Latest release](https://img.shields.io/github/v/release/danpeig/speedcrunch-appimage?label=latest%20release)](https://github.com/danpeig/speedcrunch-appimage/releases/latest)
 
 Automatically generated [AppImage](https://appimage.org/) builds of **[SpeedCrunch](https://www.speedcrunch.org/)**, the high-precision scientific calculator, for Linux, for both **x86_64 (AMD64)** and **aarch64 (ARM64)**.
 

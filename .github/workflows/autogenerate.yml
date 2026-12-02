@@ -1,0 +1,298 @@
+name: Build SpeedCrunch AppImages
+
+# Watches heldercorreia/speedcrunch for a new stable version tag (vX.Y.Z, no
+# pre-releases). When one appears (and we have not released it yet), builds
+# SpeedCrunch from source and publishes x86_64 and aarch64 AppImages as a
+# GitHub release.
+
+on:
+  schedule:
+    - cron: "43 4 * * *" # every day at 04:43 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild the latest upstream version and overwrite its release files (untick to only build if a new version exists)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # needed to create releases
+
+concurrency:
+  group: build-appimage
+  cancel-in-progress: false
+
+env:
+  SC_REPO: https://github.com/heldercorreia/speedcrunch.git
+
+jobs:
+  check:
+    name: Check for new upstream version
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.detect.outputs.build }}
+      tag: ${{ steps.detect.outputs.tag }}
+      version: ${{ steps.detect.outputs.version }}
+      release_exists: ${{ steps.detect.outputs.release_exists }}
+    steps:
+      - name: Detect latest stable upstream tag
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          # Stable tags only: vMAJOR.MINOR.PATCH. This skips pre-releases such as
+          # v1.2.0-rc.3 and non-version tags such as "development". No `head`
+          # in the pipe: it would cause SIGPIPE (exit 141) under pipefail.
+          latest_stable_tag() {
+            git ls-remote --tags --refs "$1" 'v[0-9]*' \
+              | sed 's|.*refs/tags/||' \
+              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+              | sort -V \
+              | tail -n1
+          }
+
+          TAG=$(latest_stable_tag "$SC_REPO")
+          [ -n "$TAG" ] || { echo "::error::No stable version tag found in $SC_REPO"; exit 1; }
+          VERSION=${TAG#v}
+          echo "Latest SpeedCrunch tag: $TAG"
+
+          RELEASE_EXISTS=false
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            RELEASE_EXISTS=true
+          fi
+
+          if [ "$RELEASE_EXISTS" = true ] && [ "$FORCE" != "true" ]; then
+            echo "Release $TAG already exists - nothing to do."
+            BUILD=false
+          else
+            BUILD=true
+          fi
+
+          {
+            echo "build=$BUILD"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "release_exists=$RELEASE_EXISTS"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: SpeedCrunch (${{ matrix.arch }})
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }} # ubuntu-24.04-arm is free for public repositories
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      APP: SpeedCrunch      # AppImage file name prefix
+      BIN: speedcrunch      # installed binary name
+      ARCH: ${{ matrix.arch }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      APPIMAGE_EXTRACT_AND_RUN: "1" # runners have no FUSE
+      NO_STRIP: "1"
+    steps:
+      # SpeedCrunch needs Qt >= 6.4 (Ubuntu 22.04 only ships 6.2), so the build
+      # uses Ubuntu 24.04 (glibc 2.39). The AppImage runs on distributions with
+      # an equal or newer glibc.
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git curl ca-certificates \
+            file patchelf desktop-file-utils zsync \
+            libgl1-mesa-dev libxkbcommon-dev libxcb1-dev \
+            qt6-base-dev qt6-base-dev-tools qt6-tools-dev qt6-tools-dev-tools \
+            qt6-l10n-tools libqt6help6 libqt6sql6-sqlite \
+            qt6-wayland libqt6svg6
+
+      - name: Build and install SpeedCrunch
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" "$SC_REPO" speedcrunch
+          cd speedcrunch
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_BINDIR=bin \
+            -DCMAKE_INSTALL_DATAROOTDIR=share
+          cmake --build build --parallel
+          DESTDIR="$GITHUB_WORKSPACE/AppDir" cmake --install build --config Release
+
+      - name: Download AppImage tooling
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          cd tools
+          curl -fsSL -o "linuxdeploy-$ARCH.AppImage" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$ARCH.AppImage"
+          curl -fsSL -o "linuxdeploy-plugin-qt-$ARCH.AppImage" \
+            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-$ARCH.AppImage"
+          curl -fsSL -o "appimagetool-$ARCH.AppImage" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
+          chmod +x ./*
+
+      - name: Prepare AppRun and hooks
+        run: |
+          set -euo pipefail
+
+          # Custom AppRun: source every hook (the Qt plugin adds one that sets up
+          # the plugin paths), then start the app.
+          cat > AppRun.sh <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export APPDIR="${APPDIR:-$HERE}"
+          for hook in "$APPDIR"/apprun-hooks/*.sh; do
+            [ -f "$hook" ] && . "$hook"
+          done
+          exec "$APPDIR/usr/bin/@BIN@" "$@"
+          EOF
+          sed -i "s|@BIN@|$BIN|" AppRun.sh
+          chmod +x AppRun.sh
+          mkdir -p AppDir/apprun-hooks
+
+      - name: Bundle dependencies into AppDir
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/tools:$PATH"
+          export QMAKE="$(command -v qmake6)"
+          # sqldrivers: the built-in manual uses Qt Help, which needs SQLite.
+          export EXTRA_QT_PLUGINS="sqldrivers;svg;wayland-shell-integration;wayland-graphics-integration-client;wayland-decoration-client"
+
+          ICON=$(find AppDir/usr/share/icons/hicolor/256x256 -name 'org.speedcrunch.SpeedCrunch.png' -print -quit)
+          DESKTOP=$(find AppDir/usr/share/applications -name 'org.speedcrunch.SpeedCrunch.desktop' -print -quit)
+          [ -n "$ICON" ] && [ -n "$DESKTOP" ] || { echo "::error::icon or desktop file missing"; exit 1; }
+
+          ./tools/linuxdeploy-$ARCH.AppImage \
+            --appdir AppDir \
+            --executable "AppDir/usr/bin/$BIN" \
+            --desktop-file "$DESKTOP" \
+            --icon-file "$ICON" \
+            --custom-apprun AppRun.sh \
+            --plugin qt
+
+      - name: Ensure top-level icon (.DirIcon)
+        run: |
+          set -euo pipefail
+          # appimagetool wants <Icon name>.png and .DirIcon at the top of the
+          # AppDir, named after the Icon= entry of the .desktop file.
+          DESKTOP=$(find AppDir -maxdepth 1 -name '*.desktop' -print -quit)
+          [ -n "$DESKTOP" ] || DESKTOP=$(find AppDir/usr/share/applications -name '*.desktop' -print -quit)
+          ICONNAME=$(grep -m1 '^Icon=' "$DESKTOP" | cut -d= -f2-)
+          echo "Desktop file: $DESKTOP  (Icon=$ICONNAME)"
+
+          SRC=""
+          for size in 256x256 512x512 128x128 64x64 48x48 32x32; do
+            c="AppDir/usr/share/icons/hicolor/$size/apps/$ICONNAME.png"
+            if [ -f "$c" ]; then SRC="$c"; break; fi
+          done
+          [ -n "$SRC" ] || SRC=$(find AppDir/usr/share/icons -name "$ICONNAME.png" -print -quit)
+          if [ -z "$SRC" ]; then
+            echo "::error::no PNG icon found for Icon=$ICONNAME"
+            find AppDir -iname '*speedcrunch*' \( -name '*.png' -o -name '*.svg' \) || true
+            exit 1
+          fi
+          echo "Using icon: $SRC"
+          # Remove anything already there first (e.g. a dangling .DirIcon symlink
+          # left by linuxdeploy), so cp creates real files.
+          rm -f "AppDir/$ICONNAME.png" AppDir/.DirIcon
+          cp "$SRC" "AppDir/$ICONNAME.png"
+          cp "$SRC" AppDir/.DirIcon
+          file AppDir/.DirIcon "AppDir/$ICONNAME.png"
+
+      - name: Create AppImage
+        run: |
+          set -euo pipefail
+          OUT="${APP}-${VERSION}-${ARCH}.AppImage"
+          # Embed update information (AppImageUpdate / zsync). appimagetool also
+          # writes "$OUT.zsync" next to the AppImage when zsyncmake is installed.
+          ./tools/appimagetool-$ARCH.AppImage --no-appstream \
+            -u "gh-releases-zsync|danpeig|speedcrunch-appimage|latest|${APP}-*-${ARCH}.AppImage.zsync" \
+            AppDir "$OUT"
+          test -f "$OUT.zsync" || { echo "::error::zsync file was not generated"; exit 1; }
+          sha256sum "$OUT" > "$OUT.sha256"
+          ls -lh "$OUT" "$OUT.zsync"
+
+      - name: Sanity check (no unresolved libraries, plugins bundled)
+        run: |
+          set -euo pipefail
+          OUT="${APP}-${VERSION}-${ARCH}.AppImage"
+          ./"$OUT" --appimage-extract >/dev/null
+          cd squashfs-root
+          if LD_LIBRARY_PATH="$PWD/usr/lib" ldd "usr/bin/$BIN" | grep "not found"; then
+            echo "::error::unresolved shared libraries"; exit 1
+          fi
+          test -d usr/plugins/platforms
+          test -f usr/plugins/sqldrivers/libqsqlite.so
+
+      - name: Smoke test (starts and stays running, offscreen)
+        continue-on-error: true # report a problem, but do not block the release
+        run: |
+          set -uo pipefail
+          OUT="${APP}-${VERSION}-${ARCH}.AppImage"
+          export QT_QPA_PLATFORM=offscreen
+          timeout --kill-after=3 10 ./"$OUT"
+          code=$?
+          pkill -f "$BIN" || true
+          # 124 = still running when the timeout hit (good); 137 = killed after it.
+          if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+            echo "Application started and stayed running."
+          else
+            echo "::error::application exited early with code $code"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: SpeedCrunch-*.AppImage*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      RELEASE_EXISTS: ${{ needs.check.outputs.release_exists }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: appimage-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update release
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "SpeedCrunch $VERSION" \
+              --notes "Unofficial AppImage builds of [SpeedCrunch](https://github.com/heldercorreia/speedcrunch/releases/tag/$TAG) $VERSION for Linux **x86_64** (AMD64) and **aarch64** (ARM64).
+
+          Download the file matching your CPU, then:
+
+          \`\`\`
+          chmod +x SpeedCrunch-$VERSION-<arch>.AppImage
+          ./SpeedCrunch-$VERSION-<arch>.AppImage
+          \`\`\`
+
+          The AppImages carry update information: use [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (or a manager such as Gear Lever / appimaged) to update in place. SHA-256 checksums are attached as \`.sha256\` files. Built automatically by GitHub Actions."
+          fi

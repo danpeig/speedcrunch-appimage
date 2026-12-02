@@ -238,13 +238,15 @@ jobs:
       - name: Smoke test (starts and stays running on a virtual X display)
         continue-on-error: true # report a problem, but do not block the release
         run: |
+          # GitHub runs steps with `bash -e`, so capture the exit code explicitly
+          # instead of letting a non-zero status end the script.
           set -uo pipefail
           OUT="${APP}-${VERSION}-${ARCH}.AppImage"
           # The AppImage bundles only the xcb platform plugin (no "offscreen"),
           # so run it on a virtual X server.
           export QT_QPA_PLATFORM=xcb
-          xvfb-run -a timeout --kill-after=3 10 ./"$OUT"
-          code=$?
+          code=0
+          xvfb-run -a timeout --kill-after=3 10 ./"$OUT" || code=$?
           pkill -f "$BIN" || true
           # 124 = still running when the timeout hit (good); 137 = killed after it.
           if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then

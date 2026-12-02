@@ -110,7 +110,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config git curl ca-certificates \
-            file patchelf desktop-file-utils zsync \
+            file patchelf desktop-file-utils zsync xvfb \
             libgl1-mesa-dev libxkbcommon-dev libxcb1-dev \
             qt6-base-dev qt6-base-dev-tools qt6-tools-dev qt6-tools-dev-tools \
             qt6-l10n-tools libqt6help6 libqt6sql6-sqlite \
@@ -235,13 +235,15 @@ jobs:
           test -d usr/plugins/platforms
           test -f usr/plugins/sqldrivers/libqsqlite.so
 
-      - name: Smoke test (starts and stays running, offscreen)
+      - name: Smoke test (starts and stays running on a virtual X display)
         continue-on-error: true # report a problem, but do not block the release
         run: |
           set -uo pipefail
           OUT="${APP}-${VERSION}-${ARCH}.AppImage"
-          export QT_QPA_PLATFORM=offscreen
-          timeout --kill-after=3 10 ./"$OUT"
+          # The AppImage bundles only the xcb platform plugin (no "offscreen"),
+          # so run it on a virtual X server.
+          export QT_QPA_PLATFORM=xcb
+          xvfb-run -a timeout --kill-after=3 10 ./"$OUT"
           code=$?
           pkill -f "$BIN" || true
           # 124 = still running when the timeout hit (good); 137 = killed after it.

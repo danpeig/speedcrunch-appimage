@@ -89,6 +89,9 @@ jobs:
     # 24.04 (glibc 2.39) would not.
     container:
       image: debian:12
+    defaults:
+      run:
+        shell: bash # container jobs would otherwise default to sh (dash: no pipefail)
     timeout-minutes: 90
     strategy:
       fail-fast: false

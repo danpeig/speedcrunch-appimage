@@ -22,7 +22,7 @@ chmod +x SpeedCrunch-*.AppImage
 ./SpeedCrunch-*.AppImage
 ```
 
-The builds are made on Ubuntu 24.04 (glibc 2.39), because SpeedCrunch needs Qt 6.4 or newer, so they should run on any distribution that is as new as, or newer than, that.
+The builds are made on Debian 12 (glibc 2.36), so they should run on Debian 12, Ubuntu 24.04 and any other distribution that is as new as, or newer than, that.
 
 ## Updating
 
